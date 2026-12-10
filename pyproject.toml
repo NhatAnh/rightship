@@ -1,0 +1,9 @@
+[project]
+name = "reviewer"
+version = "0.2.0"
+description = "Agentic PR reviewer: structured verdicts, repo context, adversarial verification, human triage."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+reviewer = "reviewer.cli:main"

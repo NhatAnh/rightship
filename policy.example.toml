@@ -1,0 +1,7 @@
+# Copy and pass with --policy. Severities: blocker, major, minor, nit.
+[policy]
+hard_block_on = ["blocker"]                 # confirmed findings that stop the merge
+soft_block_on = ["major"]                   # confirmed findings a human must sign off
+uncertain_soft_block_on = ["blocker", "major"]  # verifier couldn't settle: a human must look
+require_repo_context_for_pass = true        # a diff-only review can't PASS
+incomplete_verdict = "soft_block"           # an agent failed: never report that as a pass
