@@ -14,7 +14,7 @@ python -m reviewer review examples/pr.diff --repo examples/repo \
 echo $?            # 0 pass · 1 soft block · 2 hard block · 3 review incomplete
 
 python -m reviewer triage report.json     # accept / reject / re-rate each finding
-python -m unittest -v                     # 42 tests, stdlib only
+python -m unittest -v                     # 51 tests, stdlib only
 
 # what an out-of-quota model looks like: exit 3, report still written
 python -m reviewer review examples/pr.diff --repo examples/repo \
@@ -73,7 +73,13 @@ without parsing anything.
 layers. First, a context pack built in code: the full post-change files, the
 symbols the diff touches, and every usage of them. Second, sandboxed
 read-only tools (`read_file`, `search`, `list_dir`) the agents use to follow
-leads further. In the sample, the PR makes `total()` include tax.
+leads further. The repo belongs to the PR author, and the model choosing the
+tool calls can be steered by the PR, so both are treated as hostile. A
+symlink pointing outside the repo is never read. The model's regex runs in a
+child process that is killed after 5 seconds, because Python's `re` can't be
+interrupted and a pattern like `(a+)+$` would otherwise hang the reviewer.
+
+In the sample, the PR makes `total()` include tax.
 `checkout.py`, not in the diff, applies tax on top of `amount_due()`, which
 returns `total()`. Every taxed invoice is now overcharged. A diff-only
 review can't see that. Run without `--repo` and the blocker disappears:
@@ -121,7 +127,7 @@ Model-call errors come in three kinds, and each is handled differently:
 
 | Kind | Examples | Handling |
 |---|---|---|
-| `transient` | rate limit, overload, timeout, network | retried up to 3 times with capped exponential backoff (or the provider's retry-after), then the agent fails |
+| `transient` | rate limit, overload, timeout, network | retried up to 3 times with capped exponential backoff and full jitter, so parallel lenses don't retry in lockstep (or the provider's retry-after), then the agent fails |
 | `fatal` | quota exhausted, bad credentials, unknown model | not retried; the verifier is skipped if it runs on the same provider and model, since that call is bound to fail too |
 | `output` | refusal, truncated response | that agent fails; the others carry on |
 
@@ -164,7 +170,7 @@ be checked.** Then code checks the model.
 |---|---|
 | Diff parsing and line numbering. The model is shown line numbers instead of counting them. | Spotting issues: behavioural changes, broken contracts, risky failure modes |
 | Building the context pack: changed files, touched symbols, usages | Deciding what else to read (tool calls) |
-| Sandbox: read-only, can't leave the repo root, size limits | Explaining the issue and suggesting a fix |
+| Sandbox: read-only, can't leave the repo root (symlinks included), size limits, regex search time-limited in a child process | Explaining the issue and suggesting a fix |
 | Static analysis (for now three regexes standing in for real tools). Free, exact, repeatable. | Trying to refute findings (verifier) |
 | Schema validation and bounded repair of model output | Re-rating severity against evidence |
 | Location gate (file/line exist) and evidence gate (quotes match code) | |

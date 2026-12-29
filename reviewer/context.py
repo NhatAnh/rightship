@@ -16,16 +16,20 @@ line number is suspect, so we detect that instead of trusting it.
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .diff import ParsedDiff
+from .diff import ParsedDiff, split_lines
 
 MAX_FILE_BYTES = 200_000
 MAX_SEARCH_HITS = 40
+SEARCH_TIMEOUT_S = 5.0
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".mypy_cache"}
 
 DEF_RE = re.compile(r"^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_]\w*)")
@@ -38,8 +42,9 @@ class SandboxError(Exception):
 class RepoTools:
     """Read-only view of a repo checkout. Paths outside the root are refused."""
 
-    def __init__(self, root: str | os.PathLike[str]):
+    def __init__(self, root: str | os.PathLike[str], search_timeout: float = SEARCH_TIMEOUT_S):
         self.root = Path(root).resolve()
+        self.search_timeout = search_timeout
         if not self.root.is_dir():
             raise SandboxError(f"repo root {self.root} is not a directory")
 
@@ -61,15 +66,28 @@ class RepoTools:
             raise SandboxError(f"no such file: {rel}")
         if p.stat().st_size > MAX_FILE_BYTES:
             raise SandboxError(f"{rel} is larger than {MAX_FILE_BYTES} bytes")
-        return p.read_text(encoding="utf-8", errors="replace").splitlines()
+        return split_lines(p.read_text(encoding="utf-8", errors="replace"))
 
     def _iter_files(self, under: str = ".") -> Any:
+        """Files under `under`, each checked against the sandbox like read_file.
+
+        os.walk doesn't descend into symlinked directories, but symlinked
+        *files* still appear in its listing, and reading one follows the link.
+        The PR author controls the repo, so a committed link to a file outside
+        it must be skipped, as must a broken link.
+        """
         base = self._resolve(under)
         for dirpath, dirnames, filenames in os.walk(base):
             dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
             for name in sorted(filenames):
                 p = Path(dirpath) / name
-                if p.stat().st_size <= MAX_FILE_BYTES:
+                try:
+                    real = p.resolve(strict=True)
+                except OSError:
+                    continue  # broken or looping symlink
+                if self.root not in real.parents:
+                    continue  # points outside the repository
+                if real.is_file() and real.stat().st_size <= MAX_FILE_BYTES:
                     yield p
 
     # ---- tools exposed to agents --------------------------------------
@@ -82,22 +100,33 @@ class RepoTools:
         return f"{path} (lines {start}-{end} of {len(lines)})\n{body}"
 
     def search(self, pattern: str, path: str = ".") -> str:
+        """Regex search, run in a child process with a time limit.
+
+        The pattern comes from the model, and a PR can steer the model. Python's
+        re has no timeout, so a catastrophic pattern such as (a+)+$ on a long
+        line would hang this worker for good. A child process can be killed.
+        """
         try:
-            rx = re.compile(pattern)
+            re.compile(pattern)  # fail fast, with a useful message, on bad syntax
         except re.error as e:
             raise SandboxError(f"bad regex: {e}") from e
-        hits: list[str] = []
-        for p in self._iter_files(path):
-            try:
-                text = p.read_text(encoding="utf-8")
-            except (UnicodeDecodeError, OSError):
-                continue
-            for n, line in enumerate(text.splitlines(), 1):
-                if rx.search(line):
-                    hits.append(f"{p.relative_to(self.root)}:{n}: {line.strip()}")
-                    if len(hits) >= MAX_SEARCH_HITS:
-                        return "\n".join(hits) + f"\n... truncated at {MAX_SEARCH_HITS} hits"
-        return "\n".join(hits) or "no matches"
+        files = [(str(p.relative_to(self.root)), str(p)) for p in self._iter_files(path)]
+        request = json.dumps({"pattern": pattern, "files": files, "max_hits": MAX_SEARCH_HITS})
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", _SEARCH_CHILD],  # -I: ignore env vars and the cwd's modules
+                input=request, capture_output=True, text=True, timeout=self.search_timeout,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise SandboxError(f"search timed out after {self.search_timeout:g}s; use a simpler pattern") from e
+        if proc.returncode != 0:
+            last = (proc.stderr.strip().splitlines() or ["unknown error"])[-1]
+            raise SandboxError(f"search failed: {last}")
+        result = json.loads(proc.stdout)
+        out = "\n".join(result["hits"]) or "no matches"
+        if result["truncated"]:
+            out += f"\n... truncated at {MAX_SEARCH_HITS} hits"
+        return out
 
     def list_dir(self, path: str = ".") -> str:
         p = self._resolve(path)
@@ -114,6 +143,35 @@ class RepoTools:
         if name == "list_dir":
             return self.list_dir(str(args.get("path", ".")))
         raise SandboxError(f"unknown tool {name}")
+
+
+# Runs in the child process. Self-contained on purpose: under -I it imports
+# nothing from this package. Line splitting mirrors diff.split_lines, so
+# search results use the same line numbers as everything else.
+_SEARCH_CHILD = r"""
+import json, re, sys
+req = json.load(sys.stdin)
+rx = re.compile(req["pattern"])
+hits, truncated = [], False
+for rel, path in req["files"]:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except (UnicodeDecodeError, OSError):
+        continue
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    for n, line in enumerate(lines, 1):
+        if rx.search(line):
+            hits.append(f"{rel}:{n}: {line.strip()}")
+            if len(hits) >= req["max_hits"]:
+                truncated = True
+                break
+    if truncated:
+        break
+json.dump({"hits": hits, "truncated": truncated}, sys.stdout)
+"""
 
 
 TOOL_SPECS = [

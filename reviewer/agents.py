@@ -10,6 +10,7 @@ rather than as a pass.
 from __future__ import annotations
 
 import json
+import random
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -64,6 +65,7 @@ def run_agent(
     max_repairs: int = 2,
     max_retries: int = 3,
     sleep: Callable[[float], None] = time.sleep,
+    jitter: Callable[[float], float] | None = None,
 ) -> tuple[dict[str, Any], AgentRun]:
     run = AgentRun(agent, provider.model)
     t0 = time.monotonic()
@@ -74,7 +76,7 @@ def run_agent(
     try:
         while run.turns < max_turns:
             run.turns += 1
-            turn = _step_with_retry(provider, run, max_retries, sleep,
+            turn = _step_with_retry(provider, run, max_retries, sleep, jitter or full_jitter,
                                     agent=agent, system=system, messages=messages, tools=tools)
             for k, v in turn.usage.items():
                 run.usage[k] = run.usage.get(k, 0) + v
@@ -131,10 +133,18 @@ def run_agent(
 BACKOFF_CAP_S = 30.0
 
 
-def _step_with_retry(provider: Provider, run: AgentRun, max_retries: int,
-                     sleep: Callable[[float], None], **kw: Any) -> Turn:
-    """Retry only transient failures, with capped exponential backoff (or the
-    provider's retry-after). Fatal and output errors propagate immediately."""
+def full_jitter(ceiling: float) -> float:
+    """A random wait in [0, ceiling]. The lenses run in parallel and tend to hit
+    a rate limit together; without jitter they would all retry at 2s, 4s, 8s
+    and recreate the burst that caused the limit."""
+    return random.uniform(0, ceiling)
+
+
+def _step_with_retry(provider: Provider, run: AgentRun, max_retries: int, sleep: Callable[[float], None],
+                     jitter: Callable[[float], float], **kw: Any) -> Turn:
+    """Retry only transient failures: wait the provider's retry-after if it gave
+    one, else exponential backoff with full jitter; both capped. Fatal and
+    output errors propagate immediately."""
     attempt = 0
     while True:
         try:
@@ -146,7 +156,10 @@ def _step_with_retry(provider: Provider, run: AgentRun, max_retries: int,
                 raise
             attempt += 1
             run.retries += 1
-            sleep(min(BACKOFF_CAP_S, e.retry_after if e.retry_after is not None else 2.0 ** attempt))
+            if e.retry_after is not None:
+                sleep(min(BACKOFF_CAP_S, e.retry_after))
+            else:
+                sleep(jitter(min(BACKOFF_CAP_S, 2.0 ** attempt)))
 
 
 def _result(tool_use_id: str, content: str, is_error: bool) -> dict[str, Any]:

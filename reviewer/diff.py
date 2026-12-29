@@ -17,6 +17,20 @@ from dataclasses import dataclass, field
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$")
 
 
+def split_lines(text: str) -> list[str]:
+    """Split on newlines only, the way git and editors number lines.
+
+    str.splitlines() also breaks on form feed, \x1c-\x1e, \x85, \u2028 and
+    \u2029. A source file with a form feed (a page break, common in older
+    Python and C code) would gain a line and shift every number after it,
+    breaking citations and evidence checks.
+    """
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()  # a trailing newline ends the last line; it doesn't start a new one
+    return [l[:-1] if l.endswith("\r") else l for l in lines]
+
+
 @dataclass
 class DiffLine:
     kind: str  # "+", "-", " "
@@ -103,7 +117,7 @@ def parse_diff(text: str) -> ParsedDiff:
                 f"has {n_old}/{n_new} old/new lines in its body; diff may be truncated or hand-edited"
             )
 
-    lines = text.splitlines()
+    lines = split_lines(text)
     for i, raw in enumerate(lines):
         if raw.startswith("diff --git "):
             close_hunk()

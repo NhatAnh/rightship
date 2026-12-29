@@ -13,9 +13,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from reviewer.agents import AgentFailure, run_agent
+from reviewer.agents import AgentFailure, full_jitter, run_agent
 from reviewer.context import RepoTools, SandboxError, build_context_pack, check_repo_matches_diff
-from reviewer.diff import parse_diff
+from reviewer.diff import parse_diff, split_lines
 from reviewer.cli import main as cli_main
 from reviewer.llm import MockProvider, ProviderError, load_responder
 from reviewer.pipeline import ReviewConfig, _gate, review
@@ -104,6 +104,64 @@ class SchemaTests(unittest.TestCase):
         rep = review(SAMPLE, repo=REPO, reviewer=mock(), verifier=mock())
         again = ReviewReport.from_dict(json.loads(json.dumps(rep.to_dict())))
         self.assertEqual(again.to_dict(), rep.to_dict())
+
+
+class SandboxHardeningTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        base = Path(self.tmp.name)
+        (base / "repo").mkdir()
+        (base / "outside.txt").write_text("TOP_SECRET=hunter2\n")
+        (base / "repo" / "ok.py").write_text("x = 1\n")
+        self.repo = base / "repo"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_search_does_not_follow_symlink_out_of_repo(self):
+        (self.repo / "link.txt").symlink_to(Path("..") / "outside.txt")
+        tools = RepoTools(self.repo)
+        self.assertEqual(tools.search("SECRET"), "no matches")
+        with self.assertRaises(SandboxError):
+            tools.read_file("link.txt")
+
+    def test_symlink_inside_repo_still_searched(self):
+        (self.repo / "alias.py").symlink_to("ok.py")
+        self.assertIn("alias.py:1: x = 1", RepoTools(self.repo).search(r"x = 1"))
+
+    def test_broken_symlink_is_skipped_not_fatal(self):
+        (self.repo / "dangling").symlink_to("does-not-exist")
+        self.assertIn("ok.py:1", RepoTools(self.repo).search("x"))
+
+    def test_catastrophic_regex_times_out(self):
+        (self.repo / "long.txt").write_text("a" * 40 + "b\n")
+        tools = RepoTools(self.repo, search_timeout=1.0)
+        with self.assertRaisesRegex(SandboxError, "timed out"):
+            tools.search(r"(a+)+$")
+
+    def test_bad_regex_is_a_tool_error(self):
+        with self.assertRaisesRegex(SandboxError, "bad regex"):
+            RepoTools(self.repo).search("(unclosed")
+
+
+class LineSplittingTests(unittest.TestCase):
+    def test_split_lines_only_breaks_on_newline(self):
+        self.assertEqual(split_lines("a\x0cb\r\nc\u2028d\n"), ["a\x0cb", "c\u2028d"])
+        self.assertEqual(split_lines(""), [])
+        self.assertEqual(split_lines("no newline"), ["no newline"])
+
+    def test_form_feed_does_not_shift_diff_line_numbers(self):
+        text = "--- a/m.py\n+++ b/m.py\n@@ -1,2 +1,3 @@\n x = 1\n+\x0c\n y = 2\n+z = 3\n"
+        added = parse_diff(text).files[0].added_lines()
+        self.assertEqual(sorted(added), [2, 4])
+        self.assertEqual(added[4], "z = 3")
+
+    def test_form_feed_does_not_shift_file_line_numbers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "m.py").write_text("x = 1\n\x0c\ny = 2\nz = 3\n")
+            tools = RepoTools(tmp)
+            self.assertEqual(tools.lines("m.py")[3], "z = 3")
+            self.assertIn("m.py:4: z = 3", tools.search("z = 3"))
 
 
 class ContextTests(unittest.TestCase):
@@ -281,10 +339,17 @@ def flaky(fail_times, kind="transient", retry_after=None):
 
 
 class ProviderErrorTests(unittest.TestCase):
-    def _agent(self, responder, sleeps):
+    def _agent(self, responder, sleeps, jitter=lambda ceiling: ceiling):
+        # Default: no randomness, so tests can assert the backoff ceilings exactly.
         return run_agent(provider=MockProvider(responder), agent="reviewer:correctness", system="", user="",
                          repo=RepoTools(REPO), submit_name="submit_review", submit_description="",
-                         submit_schema=SUBMIT_REVIEW_SCHEMA, sleep=sleeps.append)
+                         submit_schema=SUBMIT_REVIEW_SCHEMA, sleep=sleeps.append, jitter=jitter)
+
+    def test_backoff_is_jittered_within_ceiling(self):
+        sleeps = []
+        self._agent(flaky(3), sleeps, jitter=full_jitter)
+        for wait, ceiling in zip(sleeps, [2.0, 4.0, 8.0]):
+            self.assertTrue(0 <= wait <= ceiling, (wait, ceiling))
 
     def test_transient_error_is_retried_with_backoff(self):
         sleeps = []
